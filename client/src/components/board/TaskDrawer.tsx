@@ -12,7 +12,7 @@ import { errorMessage } from '../../api/client';
 import { useAuthStore } from '../../store/auth';
 import { Avatar } from '../ui/Avatar';
 import { Spinner } from '../ui/Spinner';
-import { cn } from '../../lib/utils';
+import { cn, safeHref } from '../../lib/utils';
 import { VoiceRecorder } from './VoiceRecorder';
 
 const priorityOptions = ['urgent', 'high', 'medium', 'low'];
@@ -339,30 +339,30 @@ export function TaskDrawer({ board, task, onClose }: { board: Board; task: Task;
 
               <section className="mb-5">
                 <label className="mb-2 block text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                  Subtasks ({current.subtasks?.filter((s) => s.completed).length ?? 0}/{current.subtasks?.length ?? 0})
+                  Subtasks ({current.subtasks?.filter((s) => s.done).length ?? 0}/{current.subtasks?.length ?? 0})
                 </label>
                 <div className="space-y-1.5">
-                  {(current.subtasks ?? []).map((s) => (
-                    <div key={s._id} className="flex items-center gap-2 rounded-md bg-slate-100 dark:bg-slate-800/60 px-2.5 py-1.5">
+                  {(current.subtasks ?? []).map((s, idx) => (
+                    <div key={s._id ?? `new-${idx}`} className="flex items-center gap-2 rounded-md bg-slate-100 dark:bg-slate-800/60 px-2.5 py-1.5">
                       <input
                         type="checkbox"
-                        checked={s.completed}
+                        checked={s.done}
                         onChange={() =>
                           update.mutate({
-                            subtasks: (current.subtasks ?? []).map((x) =>
-                              x._id === s._id ? { ...x, completed: !x.completed } : x
+                            subtasks: (current.subtasks ?? []).map((x, i) =>
+                              i === idx ? { ...x, done: !x.done } : x
                             ),
                           } as Partial<Task>)
                         }
                         className="h-3.5 w-3.5 accent-orange-600"
                       />
-                      <span className={s.completed ? 'text-xs text-slate-500 dark:text-slate-400 line-through' : 'text-xs text-slate-700 dark:text-slate-200'}>
+                      <span className={s.done ? 'text-xs text-slate-500 dark:text-slate-400 line-through' : 'text-xs text-slate-700 dark:text-slate-200'}>
                         {s.title}
                       </span>
                       <button
                         onClick={() =>
                           update.mutate({
-                            subtasks: (current.subtasks ?? []).filter((x) => x._id !== s._id),
+                            subtasks: (current.subtasks ?? []).filter((_, i) => i !== idx),
                           } as Partial<Task>)
                         }
                         className="ml-auto text-slate-300 hover:text-red-500"
@@ -386,8 +386,8 @@ export function TaskDrawer({ board, task, onClose }: { board: Board; task: Task;
                       <button
                         onClick={() =>
                           update.mutate({
-                            dependencies: (current.dependencies ?? []).filter((x) => x.id !== d.id),
-                          } as Partial<Task>)
+                            dependencies: (current.dependencies ?? []).filter((x) => x.id !== d.id).map((x) => x.id),
+                          } as unknown as Partial<Task>)
                         }
                         className="ml-auto text-slate-300 hover:text-red-500"
                       >
@@ -467,8 +467,8 @@ export function TaskDrawer({ board, task, onClose }: { board: Board; task: Task;
                         <span className="text-[11px] text-slate-500 dark:text-slate-400">{format(new Date(c.createdAt), 'MMM d, HH:mm')}</span>
                       </div>
                       <p className="text-sm whitespace-pre-wrap text-slate-700 dark:text-slate-200">{c.body}</p>
-                      {c.attachments.map((a) => (
-                        <a key={a.publicId} href={a.url} target="_blank" rel="noreferrer" className="mt-1 flex items-center gap-1 text-xs text-orange-600 hover:underline">
+                      {c.attachments.filter((a) => safeHref(a.url)).map((a) => (
+                        <a key={a.publicId} href={safeHref(a.url)} target="_blank" rel="noopener noreferrer" className="mt-1 flex items-center gap-1 text-xs text-orange-600 hover:underline">
                           <Paperclip size={12} /> {a.name}
                         </a>
                       ))}
@@ -579,7 +579,8 @@ function AddSubtaskForm({ task, update }: { task: Task; update: { mutate: (paylo
 
   const add = () => {
     if (!title.trim()) return;
-    const newItem = { _id: `sub-${Date.now().toString(36)}`, title: title.trim(), completed: false };
+    // No client-made _id: the server assigns a real ObjectId when it saves the subtask.
+    const newItem = { title: title.trim(), done: false };
     update.mutate({
       subtasks: [...(task.subtasks ?? []), newItem],
     } as Partial<Task>);

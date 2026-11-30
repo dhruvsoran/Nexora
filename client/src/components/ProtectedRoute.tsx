@@ -9,12 +9,18 @@ export function ProtectedRoute() {
   const { accessToken, user, setUser } = useAuthStore();
   const [checking, setChecking] = useState(Boolean(accessToken) && !user);
 
+  // Connect whenever we have a session. Previously this only ran when the user had to be
+  // re-fetched; since the user is persisted in localStorage, a page reload never connected the
+  // socket and all real-time updates silently stopped.
+  useEffect(() => {
+    if (accessToken) connectSocket();
+  }, [accessToken]);
+
   useEffect(() => {
     if (accessToken && !user) {
       fetchMe()
         .then((u) => {
           setUser(u);
-          connectSocket();
         })
         .catch(() => useAuthStore.getState().logout())
         .finally(() => setChecking(false));

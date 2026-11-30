@@ -27,7 +27,7 @@ export function TaskCard({ task, onOpen }: { task: Task; onOpen: () => void }) {
 
   const done = Boolean(task.completedAt);
   const overdue = isOverdue(task);
-  const subsDone = task.subtasks.filter((s) => s.completed).length;
+  const subsDone = task.subtasks.filter((s) => s.done).length;
   const subsTotal = task.subtasks.length;
   const subsPct = subsTotal > 0 ? Math.round((subsDone / subsTotal) * 100) : 0;
 

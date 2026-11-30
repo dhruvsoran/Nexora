@@ -14,21 +14,42 @@ import { config } from '../config/index.js';
 import { recordAudit } from '../services/audit.js';
 import { AuditAction } from '../models/AuditLog.js';
 
-const REFRESH_TOKEN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Parses jsonwebtoken-style durations ("7d", "15m", "3600") into milliseconds. */
+function durationMs(value: string, fallbackMs: number): number {
+  const match = /^(\d+)\s*(ms|s|m|h|d|w)?$/i.exec(value.trim());
+  if (!match) return fallbackMs;
+  const n = Number(match[1]);
+  const unit = (match[2] ?? 's').toLowerCase();
+  const mult: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+  return n * mult[unit];
+}
+
+// Kept in sync with REFRESH_TOKEN_TTL so the cookie and the JWT expire together.
+const REFRESH_TOKEN_AGE_MS = durationMs(config.refreshTokenTtl, 7 * 24 * 60 * 60 * 1000);
+const REFRESH_TOKEN_AGE_S = Math.ceil(REFRESH_TOKEN_AGE_MS / 1000);
+
+const cookieOptions = {
+  httpOnly: true,
+  secure: config.cookieSecure,
+  sameSite: (config.cookieSecure ? 'none' : 'lax') as 'none' | 'lax',
+  path: '/api/auth',
+};
+
+// Hash of a random value: login spends the same bcrypt time whether or not the email exists,
+// so response timing doesn't reveal which emails are registered.
+const DUMMY_HASH = bcrypt.hashSync(randomUUID(), 10);
 
 function setTokens(res: Response, userId: string): { accessToken: string; refreshToken: string } {
   const accessToken = signAccessToken(userId, randomUUID());
   const refreshToken = signRefreshToken(userId, randomUUID());
 
-  res.cookie('refreshToken', refreshToken, {
-    httpOnly: true,
-    secure: config.cookieSecure,
-    sameSite: config.cookieSecure ? 'none' : 'lax',
-    maxAge: REFRESH_TOKEN_AGE_MS,
-    path: '/api/auth',
-  });
+  res.cookie('refreshToken', refreshToken, { ...cookieOptions, maxAge: REFRESH_TOKEN_AGE_MS });
 
   return { accessToken, refreshToken };
+}
+
+function revokeKey(jti: string) {
+  return cacheKey('token', 'blacklist', jti);
 }
 
 function publicUser(user: {
@@ -60,6 +81,9 @@ export async function register(req: Request, res: Response, next: NextFunction):
     if (!name || !email || !password) {
       throw ApiError.badRequest('name, email and password are required');
     }
+    if (typeof name !== 'string' || !name.trim() || typeof email !== 'string') {
+      throw ApiError.badRequest('Invalid name or email');
+    }
     if (typeof password !== 'string' || password.length < 8) {
       throw ApiError.badRequest('Password must be at least 8 characters');
     }
@@ -71,7 +95,7 @@ export async function register(req: Request, res: Response, next: NextFunction):
     if (existing) throw ApiError.conflict('Email is already registered');
 
     const hash = await bcrypt.hash(password, 10);
-    const user = await User.create({ name, email, password: hash });
+    const user = await User.create({ name: name.trim().slice(0, 80), email, password: hash });
     const { accessToken, refreshToken } = setTokens(res, String(user._id));
     await recordAudit(String(user._id), AuditAction.USER_REGISTERED, 'user', String(user._id), 'Registered account');
 
@@ -87,13 +111,11 @@ export async function register(req: Request, res: Response, next: NextFunction):
 export async function login(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { email, password } = req.body;
-    if (!email || !password) throw ApiError.badRequest('email and password are required');
+    if (!email || !password || typeof password !== 'string') throw ApiError.badRequest('email and password are required');
 
-    const user = await User.findOne({ email: String(email).toLowerCase() }).select('+password');
-    if (!user) throw ApiError.unauthorized('Invalid email or password');
-
-    const match = await bcrypt.compare(password, user.password);
-    if (!match) throw ApiError.unauthorized('Invalid email or password');
+    const user = await User.findOne({ email: String(email).toLowerCase().trim() }).select('+password');
+    const match = await bcrypt.compare(password, user?.password ?? DUMMY_HASH);
+    if (!user || !match) throw ApiError.unauthorized('Invalid email or password');
 
     if (user.status === 'suspended') throw ApiError.forbidden('Your account has been suspended');
 
@@ -122,18 +144,24 @@ export async function refresh(req: Request, res: Response, next: NextFunction): 
       throw ApiError.unauthorized('Invalid refresh token');
     }
 
-    const redis = getRedis();
-    const blacklisted = await redis
-      .get(cacheKey('token', 'blacklist', payload.jti))
-      .catch(() => null);
-    if (blacklisted) throw ApiError.unauthorized('Refresh token has been revoked');
+    // Rotation: each refresh token is single-use. SET NX claims the jti atomically, so two
+    // concurrent requests with the same token can't both succeed. If Redis is unreachable we
+    // fail closed - otherwise logged-out (revoked) tokens would keep working during an outage.
+    let claimed: string | null;
+    try {
+      claimed = await getRedis().set(revokeKey(payload.jti), '1', 'EX', REFRESH_TOKEN_AGE_S, 'NX');
+    } catch {
+      throw new ApiError(503, 'Session service temporarily unavailable, please try again', 'UNAVAILABLE');
+    }
+    if (claimed !== 'OK') throw ApiError.unauthorized('Refresh token has been revoked');
 
     const user = await User.findById(payload.sub);
     if (!user) throw ApiError.unauthorized('User no longer exists');
+    if (user.status === 'suspended') {
+      res.clearCookie('refreshToken', cookieOptions);
+      throw ApiError.forbidden('Your account has been suspended');
+    }
 
-    await redis
-      .set(cacheKey('token', 'blacklist', payload.jti), '1', 'EX', REFRESH_TOKEN_AGE_MS / 1000)
-      .catch(() => undefined);
     const { accessToken, refreshToken } = setTokens(res, String(user._id));
 
     res.json({
@@ -152,13 +180,15 @@ export async function logout(req: Request, res: Response, next: NextFunction): P
       try {
         const payload = verifyRefreshToken(token);
         await getRedis()
-          .set(cacheKey('token', 'blacklist', payload.jti), '1', 'EX', REFRESH_TOKEN_AGE_MS / 1000)
+          .set(revokeKey(payload.jti), '1', 'EX', REFRESH_TOKEN_AGE_S)
           .catch(() => undefined);
+        await recordAudit(payload.sub, AuditAction.LOGOUT, 'user', payload.sub, 'Logged out');
       } catch {
         // ignore invalid token on logout
       }
     }
-    res.clearCookie('refreshToken', { path: '/api/auth' });
+    // Must match the options used to set the cookie, or cross-site browsers won't clear it.
+    res.clearCookie('refreshToken', cookieOptions);
     res.json({ success: true, data: { message: 'Logged out' } });
   } catch (err) {
     next(err);

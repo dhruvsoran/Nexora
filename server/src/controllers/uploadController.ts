@@ -45,8 +45,22 @@ const upload = multer({
   },
 });
 
+/**
+ * Multer reports size/type problems from inside the middleware, before uploadFile runs,
+ * so they used to reach the global handler as plain Errors and come back as 500s.
+ */
 export function uploadMiddleware() {
-  return upload.single('file');
+  const single = upload.single('file');
+  return (req: Request, res: Response, next: NextFunction) => {
+    single(req, res, (err: unknown) => {
+      if (!err) return next();
+      if (err instanceof multer.MulterError) {
+        const mb = Math.round(config.maxUploadBytes / 1024 / 1024);
+        return next(ApiError.badRequest(err.code === 'LIMIT_FILE_SIZE' ? `File is too large (max ${mb} MB)` : err.message));
+      }
+      return next(err);
+    });
+  };
 }
 
 export async function uploadFile(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
@@ -57,10 +71,6 @@ export async function uploadFile(req: AuthRequest, res: Response, next: NextFunc
     file.name = req.file.originalname;
     res.status(201).json({ success: true, data: { file } });
   } catch (err) {
-    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-      next(ApiError.badRequest('File is too large'));
-      return;
-    }
     next(err);
   }
 }

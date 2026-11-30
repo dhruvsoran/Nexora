@@ -7,7 +7,7 @@ import { AuthRequest } from '../middleware/auth.js';
 
 export async function globalSearch(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const q = String(req.query.q ?? '').trim();
+    const q = String(req.query.q ?? '').trim().slice(0, 100);
     if (!q) {
       res.json({ success: true, data: { boards: [], tasks: [], users: [] } });
       return;
@@ -23,12 +23,16 @@ export async function globalSearch(req: AuthRequest, res: Response, next: NextFu
       }
     }
 
+    const activeBoardIds = (
+      await Board.find({ workspace: { $in: workspaceIds }, archived: false }).select('_id').lean()
+    ).map((b) => b._id);
+
     const [boards, tasks, users] = await Promise.all([
       Board.find({ workspace: { $in: workspaceIds }, archived: false, $text: { $search: q } })
         .select('name key color workspace')
         .limit(10)
         .lean(),
-      Task.find({ workspace: { $in: workspaceIds }, $text: { $search: q } })
+      Task.find({ workspace: { $in: workspaceIds }, board: { $in: activeBoardIds }, $text: { $search: q } })
         .select('title board columnId priority labels')
         .limit(20)
         .lean(),

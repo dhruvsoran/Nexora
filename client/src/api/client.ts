@@ -20,13 +20,30 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
 
 let refreshPromise: Promise<string | null> | null = null;
 
-async function refreshAccessToken(): Promise<string | null> {
+const NO_REFRESH = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout'];
+
+/** Shares one in-flight refresh between every caller (axios interceptor and socket reconnects). */
+export function refreshAccessToken(): Promise<string | null> {
+  refreshPromise = refreshPromise ?? doRefresh().finally(() => {
+    refreshPromise = null;
+  });
+  return refreshPromise;
+}
+
+/**
+ * Resolves to the new token, or null when the session is really over (401/403).
+ * Throws on transient failures (network, 5xx) so the caller keeps the user signed in.
+ */
+async function doRefresh(): Promise<string | null> {
   try {
     const { data } = await axios.post(`${API_ORIGIN}/api/auth/refresh`, null, { withCredentials: true });
     useAuthStore.getState().setAccessToken(data.data.accessToken);
+    if (data.data.user) useAuthStore.getState().setUser(data.data.user);
     return data.data.accessToken as string;
-  } catch {
-    return null;
+  } catch (err) {
+    const status = axios.isAxiosError(err) ? err.response?.status : undefined;
+    if (status === 401 || status === 403) return null;
+    throw err;
   }
 }
 
@@ -36,11 +53,15 @@ api.interceptors.response.use(
     const original = error.config as InternalAxiosRequestConfig & { _retry?: boolean };
     const status = error.response?.status;
 
-    if (status === 401 && original && !original._retry && !original.url?.includes('/auth/')) {
+    // Only the credential endpoints themselves skip the refresh; /auth/me must refresh like any other call.
+    if (status === 401 && original && !original._retry && !NO_REFRESH.some((p) => original.url?.includes(p))) {
       original._retry = true;
-      refreshPromise = refreshPromise ?? refreshAccessToken();
-      const token = await refreshPromise;
-      refreshPromise = null;
+      let token: string | null;
+      try {
+        token = await refreshAccessToken();
+      } catch {
+        return Promise.reject(error); // temporary problem: don't log the user out
+      }
 
       if (token) {
         original.headers.Authorization = `Bearer ${token}`;

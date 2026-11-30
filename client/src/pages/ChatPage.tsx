@@ -8,11 +8,11 @@ import { uploadFile } from '../api/upload';
 import { errorMessage } from '../api/client';
 import { getWorkspace } from '../api/workspaces';
 import { usePresence } from '../hooks/usePresence';
-import { getSocket, joinChannelRoom, leaveChannelRoom, sendTyping } from '../store/socket';
+import { useSocket, joinChannelRoom, leaveChannelRoom, sendTyping } from '../store/socket';
 import { MessageItem } from '../api/types';
 import { Avatar } from '../components/ui/Avatar';
 import { Skeleton } from '../components/ui/Skeleton';
-import { cn } from '../lib/utils';
+import { cn, safeHref } from '../lib/utils';
 
 export function ChatPage() {
   const { workspaceId = '', channelId } = useParams();
@@ -61,11 +61,12 @@ export function ChatPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
+  const socket = useSocket();
+
   useEffect(() => {
     if (!activeId) return;
     joinChannelRoom(activeId);
-    const socket = getSocket();
-    if (!socket) return;
+    if (!socket) return () => leaveChannelRoom(activeId);
 
     const onMessage = (msg: MessageItem) => {
       if (String(msg.channel) === activeId) {
@@ -90,7 +91,7 @@ export function ChatPage() {
       socket.off('message:new', onMessage);
       socket.off('typing', onTyping);
     };
-  }, [activeId, workspace.data]);
+  }, [activeId, workspace.data, socket]);
 
   const handleSend = async (body?: string) => {
     if (!activeId) return;
@@ -221,13 +222,16 @@ export function ChatPage() {
                         <span className="text-[11px] text-slate-500 dark:text-slate-400">{format(new Date(m.createdAt), 'MMM d, HH:mm')}</span>
                       </div>
                       <p className="text-sm whitespace-pre-wrap text-slate-700 dark:text-slate-200">
-                        {m.body.startsWith('[Attachment]') ? (
-                          <a href={m.body.replace('[Attachment] ', '')} target="_blank" rel="noreferrer" className="text-orange-600 hover:underline dark:text-orange-300">
-                            📎 {m.body.replace('[Attachment] ', '').split('/').pop()}
-                          </a>
-                        ) : (
-                          m.body
-                        )}
+                        {(() => {
+                          const href = m.body.startsWith('[Attachment]') ? safeHref(m.body.slice('[Attachment]'.length)) : undefined;
+                          return href ? (
+                            <a href={href} target="_blank" rel="noopener noreferrer" className="text-orange-600 hover:underline dark:text-orange-300">
+                              📎 {href.split('/').pop()}
+                            </a>
+                          ) : (
+                            m.body
+                          );
+                        })()}
                       </p>
                     </div>
                   </div>

@@ -51,6 +51,10 @@ export function createApp() {
   });
 
   app.use('/api/auth', authRoutes);
+  // Must be mounted on its own prefix and BEFORE the routers below: they are mounted at '/api'
+  // with router.use(protect), which would reject the public GET /api/invites/:token preview.
+  // (It used to be mounted at '/api', so every /api/invites/* request returned 404.)
+  app.use('/api/invites', inviteRoutes);
   app.use('/api/workspaces', workspaceRoutes);
   app.use('/api', boardRoutes);
   app.use('/api', chatRoutes);
@@ -61,7 +65,6 @@ export function createApp() {
   app.use('/api', searchRoutes);
   app.use('/api', agoraRoutes);
   app.use('/api', milestoneRoutes);
-  app.use('/api', inviteRoutes);
   app.use('/api/admin', adminRoutes);
 
   app.use(notFound);

@@ -10,6 +10,7 @@ import { isMember } from '../services/membership.js';
 import { generateJson } from '../services/gemini.js';
 import { User } from '../models/User.js';
 import { getRedis, cacheKey } from '../config/redis.js';
+import { getIO, boardRoom } from '../services/socketService.js';
 
 function invalidateBoard(boardId: string) {
   return getRedis().del(cacheKey('board', boardId)).catch(() => undefined);
@@ -38,7 +39,7 @@ export async function summarizeBoard(req: AuthRequest, res: Response, next: Next
     const { boardId } = req.params;
     const { board } = await loadBoardContext(boardId, String(req.user!._id));
 
-    const tasks = await Task.find({ board: board._id, archived: { $ne: true } })
+    const tasks = await Task.find({ board: board._id })
       .select('title description priority columnId labels')
       .lean();
 
@@ -127,7 +128,8 @@ export async function generateTasks(req: AuthRequest, res: Response, next: NextF
   try {
     const { boardId } = req.params;
     const { prompt } = req.body;
-    if (!prompt) throw ApiError.badRequest('prompt is required');
+    if (!prompt || typeof prompt !== 'string') throw ApiError.badRequest('prompt is required');
+    if (prompt.length > 2000) throw ApiError.badRequest('prompt is too long (max 2000 characters)');
     const { board, ws } = await loadBoardContext(boardId, String(req.user!._id));
 
     const data = await generateJson(
@@ -159,6 +161,7 @@ export async function generateTasks(req: AuthRequest, res: Response, next: NextF
     }
 
     await invalidateBoard(String(board._id));
+    getIO()?.to(boardRoom(String(board._id))).emit('task:created', { count: created.length });
     res.status(201).json({ success: true, data: { tasks: created, workspaceId: String(ws._id) } });
   } catch (err) {
     next(err);
@@ -170,7 +173,7 @@ export async function prioritizeTasks(req: AuthRequest, res: Response, next: Nex
     const { boardId } = req.params;
     const { board } = await loadBoardContext(boardId, String(req.user!._id));
 
-    const tasks = await Task.find({ board: board._id, archived: { $ne: true } })
+    const tasks = await Task.find({ board: board._id, completedAt: null })
       .select('title dueDate storyPoints priority completedAt')
       .sort({ order: 1 })
       .limit(60)
@@ -189,12 +192,13 @@ export async function prioritizeTasks(req: AuthRequest, res: Response, next: Nex
       if (!byId.has(id)) continue;
       const priority = ['low', 'medium', 'high', 'urgent'].find((v) => v === p.priority) ?? null;
       if (priority) {
-        await Task.updateOne({ _id: id }, { $set: { priority } });
+        await Task.updateOne({ _id: id, board: board._id }, { $set: { priority } });
       }
       results.push({ id, reason: String(p.reason ?? '') });
     }
 
     await invalidateBoard(String(board._id));
+    getIO()?.to(boardRoom(String(board._id))).emit('task:updated', {});
     res.json({ success: true, data: { tasks: results } });
   } catch (err) {
     next(err);
@@ -206,7 +210,7 @@ export async function detectRisks(req: AuthRequest, res: Response, next: NextFun
     const { boardId } = req.params;
     const { board } = await loadBoardContext(boardId, String(req.user!._id));
 
-    const tasks = await Task.find({ board: board._id, archived: { $ne: true } })
+    const tasks = await Task.find({ board: board._id })
       .select('title dueDate storyPoints priority completedAt createdAt')
       .lean();
 
@@ -247,14 +251,15 @@ export async function weeklyReport(req: AuthRequest, res: Response, next: NextFu
 
     const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     const weekAgoStart = new Date(weekAgo.setHours(0, 0, 0, 0));
-    const [tasks, activities, boards] = await Promise.all([
+    const [tasks, completed, activities, boards] = await Promise.all([
       Task.find({ workspace: ws._id, createdAt: { $gte: weekAgoStart } }).select('title board priority dueDate completedAt').lean(),
+      // Count everything finished this week, not only tasks that were also created this week.
+      Task.countDocuments({ workspace: ws._id, completedAt: { $gte: weekAgoStart } }),
       Activity.find({ workspace: ws._id, createdAt: { $gte: weekAgoStart } }).countDocuments(),
-      Board.find({ workspace: ws._id }).select('name').lean(),
+      Board.find({ workspace: ws._id, archived: false }).select('name').lean(),
     ]);
 
     const created = tasks.length;
-    const completed = tasks.filter((t) => t.completedAt).length;
     const membersCount = ws.members.length;
 
     const data = await generateJson(
@@ -266,11 +271,8 @@ export async function weeklyReport(req: AuthRequest, res: Response, next: NextFu
       data: {
         summary: data.summary ?? '',
         highlights: Array.isArray(data.highlights) ? data.highlights : [],
-        metrics: {
-          created: Number((data.metrics as Record<string, unknown> | undefined)?.created) || created,
-          completed: Number((data.metrics as Record<string, unknown> | undefined)?.completed) || completed,
-          activity: Number((data.metrics as Record<string, unknown> | undefined)?.activity) || activities,
-        },
+        // Real numbers from the database; the model's own "metrics" can be made up.
+        metrics: { created, completed, activity: activities },
         focusAreas: Array.isArray(data.focusAreas) ? data.focusAreas : [],
         nextWeek: data.nextWeek ?? '',
       },

@@ -7,6 +7,21 @@ import { Workspace, MemberDoc } from '../models/Workspace.js';
 import { ApiError } from '../utils/ApiError.js';
 import { AuthRequest } from '../middleware/auth.js';
 import { isMember, requireRole, CAN_MANAGE } from '../services/membership.js';
+import { getRedis, cacheKey } from '../config/redis.js';
+
+/** getBoard caches milestones for 30s, so every milestone change must drop that cache. */
+function invalidateBoard(boardId: unknown) {
+  return getRedis().del(cacheKey('board', String(boardId))).catch(() => undefined);
+}
+
+/** PATCH/DELETE /milestones/:id carry no boardId, so resolve the board from the milestone itself. */
+async function loadMilestone(id: string, userId: string) {
+  if (!Types.ObjectId.isValid(id)) throw ApiError.badRequest('Invalid milestone id');
+  const milestone = await Milestone.findById(id);
+  if (!milestone) throw ApiError.notFound('Milestone not found');
+  const { board, ws } = await loadBoard(String(milestone.board), userId);
+  return { milestone, board, ws };
+}
 
 async function loadBoard(boardId: string, userId: string) {
   if (!Types.ObjectId.isValid(boardId)) throw ApiError.badRequest('Invalid board id');
@@ -46,6 +61,7 @@ export async function createMilestone(req: AuthRequest, res: Response, next: Nex
       dueDate: dueDate ?? null,
       createdBy: req.user!._id,
     });
+    await invalidateBoard(board._id);
 
     res.status(201).json({ success: true, data: { milestone, workspaceId: String(ws._id) } });
   } catch (err) {
@@ -55,12 +71,8 @@ export async function createMilestone(req: AuthRequest, res: Response, next: Nex
 
 export async function updateMilestone(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { boardId, id } = req.params;
-    const { board, ws } = await loadBoard(boardId, String(req.user!._id));
+    const { milestone, board, ws } = await loadMilestone(req.params.id, String(req.user!._id));
     requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
-
-    const milestone = await Milestone.findOne({ _id: id, board: board._id });
-    if (!milestone) throw ApiError.notFound('Milestone not found');
 
     const { name, description, color, dueDate, completed } = req.body;
     if (name !== undefined) milestone.name = name;
@@ -69,6 +81,7 @@ export async function updateMilestone(req: AuthRequest, res: Response, next: Nex
     if (dueDate !== undefined) milestone.dueDate = dueDate ?? null;
     if (completed !== undefined) milestone.completedAt = completed ? new Date() : null;
     await milestone.save();
+    await invalidateBoard(board._id);
 
     res.json({ success: true, data: { milestone } });
   } catch (err) {
@@ -78,13 +91,12 @@ export async function updateMilestone(req: AuthRequest, res: Response, next: Nex
 
 export async function deleteMilestone(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { boardId, id } = req.params;
-    const { board, ws } = await loadBoard(boardId, String(req.user!._id));
+    const { milestone, board, ws } = await loadMilestone(req.params.id, String(req.user!._id));
     requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
 
-    const milestone = await Milestone.findOneAndDelete({ _id: id, board: board._id });
-    if (!milestone) throw ApiError.notFound('Milestone not found');
-    await Task.updateMany({ milestone: milestone._id }, { $unset: { milestone: 1 } });
+    await milestone.deleteOne();
+    await Task.updateMany({ milestone: milestone._id }, { $set: { milestone: null } });
+    await invalidateBoard(board._id);
 
     res.json({ success: true, data: { deleted: true } });
   } catch (err) {
@@ -104,6 +116,9 @@ export async function workspaceCalendar(req: AuthRequest, res: Response, next: N
 
     const from = req.query.from ? new Date(String(req.query.from)) : null;
     const to = req.query.to ? new Date(String(req.query.to)) : null;
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) {
+      throw ApiError.badRequest('Invalid date range');
+    }
     const dateFilter: Record<string, unknown> = { $ne: null };
     if (from) dateFilter.$gte = from;
     if (to) dateFilter.$lte = to;
@@ -112,11 +127,11 @@ export async function workspaceCalendar(req: AuthRequest, res: Response, next: N
     const boardIds = boards.map((b) => b._id);
 
     const [tasks, milestones] = await Promise.all([
-      Task.find({ workspace: ws._id, dueDate: dateFilter as never })
+      Task.find({ workspace: ws._id, board: { $in: boardIds }, dueDate: dateFilter as never })
         .select('title board milestone dueDate priority assignees completedAt')
         .populate('assignees', 'name email avatar')
         .lean(),
-      Milestone.find({ workspace: ws._id, dueDate: dateFilter as never })
+      Milestone.find({ workspace: ws._id, board: { $in: boardIds }, dueDate: dateFilter as never })
         .select('board name color dueDate completedAt')
         .lean(),
     ]);

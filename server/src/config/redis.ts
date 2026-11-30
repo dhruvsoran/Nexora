@@ -13,7 +13,9 @@ export function getRedis(): Redis {
     _redis = new Redis(config.redisUrl, {
       maxRetriesPerRequest: 3,
       lazyConnect: false,
-      enableOfflineQueue: false,
+      // Queue commands during short reconnects instead of failing them instantly; refresh-token
+      // rotation fails closed on Redis errors, so instant failures would log users out on any blip.
+      enableOfflineQueue: true,
       tls: needsTls ? {} : undefined,
     });
     _redis.on('error', (err) => {

@@ -23,9 +23,9 @@ export async function generateJson(prompt: string): Promise<Record<string, unkno
   const genModel = getModel();
   const result = await genModel.generateContent({
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    // Gemini 3.x models deprecate custom sampling params (temperature/top_p/top_k).
     generationConfig: {
       responseMimeType: 'application/json',
-      temperature: 0.4,
     },
   });
 
@@ -35,5 +35,9 @@ export async function generateJson(prompt: string): Promise<Record<string, unkno
   if (start === -1 || end === -1) {
     throw new Error('Gemini did not return valid JSON');
   }
-  return JSON.parse(text.slice(start, end + 1));
+  try {
+    return JSON.parse(text.slice(start, end + 1));
+  } catch {
+    throw new Error('Gemini did not return valid JSON');
+  }
 }
