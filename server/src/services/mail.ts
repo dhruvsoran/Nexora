@@ -34,7 +34,8 @@ export async function sendInviteEmail(opts: InviteMailOptions): Promise<{ sent: 
     return { sent: false, error: 'SMTP not configured' };
   }
 
-  const title = `${escapeHtml(opts.inviterName)} invited you to ${escapeHtml(opts.workspaceName)} on ${config.appName}`;
+  // Plain-text subject: HTML-escaping it showed "&amp;" etc. literally in inboxes.
+  const title = `${opts.inviterName} invited you to ${opts.workspaceName} on ${config.appName}`.replace(/[\r\n]+/g, ' ');
 
   const html = `<!doctype html>
 <html>
@@ -51,8 +52,8 @@ export async function sendInviteEmail(opts: InviteMailOptions): Promise<{ sent: 
           <tr><td style="padding:28px 32px 8px;">
             <h1 style="margin:0 0 8px;font-size:20px;color:#0f172a;line-height:1.3;">You're invited to <span style="color:#0f766e;">${escapeHtml(opts.workspaceName)}</span></h1>
             <p style="margin:0 0 16px;font-size:14px;color:#475569;line-height:1.6;">${escapeHtml(opts.inviterName)} invited you to collaborate on the ${escapeHtml(opts.workspaceName)} workspace. Boards, milestones, chat and an AI assistant are waiting.</p>
-            <a href="${opts.inviteUrl}" style="display:inline-block;background:#0f766e;color:#ffffff;font-size:14px;font-weight:700;padding:12px 22px;border-radius:10px;text-decoration:none;">Accept invitation</a>
-            <p style="margin:16px 0 0;font-size:12px;color:#64748b;line-height:1.6;">Or copy this link into your browser:<br /><span style="color:#0f766e;">${opts.inviteUrl}</span></p>
+            <a href="${escapeHtml(opts.inviteUrl)}" style="display:inline-block;background:#0f766e;color:#ffffff;font-size:14px;font-weight:700;padding:12px 22px;border-radius:10px;text-decoration:none;">Accept invitation</a>
+            <p style="margin:16px 0 0;font-size:12px;color:#64748b;line-height:1.6;">Or copy this link into your browser:<br /><span style="color:#0f766e;">${escapeHtml(opts.inviteUrl)}</span></p>
           </td></tr>
           <tr><td style="padding:16px 32px 28px;">
             <p style="margin:0;font-size:12px;color:#94a3b8;">This invitation expires in 7 days. If you weren't expecting this, you can safely ignore this email.</p>

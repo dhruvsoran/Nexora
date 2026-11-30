@@ -1,11 +1,11 @@
-# ProjectFlow — Project Management SaaS
+# Nexora — Project Management SaaS
 
 A production-ready team collaboration platform (Jira + Trello + Slack lite) built on the MERN stack.
 
 ## Stack
 
 - **Frontend:** React, TypeScript, Tailwind CSS, Vite, Zustand, TanStack Query, dnd-kit, Socket.IO client
-- **Backend:** Node.js, Express, TypeScript, Mongoose, Socket.IO, ioredis, Zod
+- **Backend:** Node.js, Express, TypeScript, Mongoose, Socket.IO, ioredis
 - **Database:** MongoDB (Atlas)
 - **Cache / presence / tokens:** Redis (cloud, e.g. Upstash / Redis Cloud)
 - **Storage:** Cloudinary (image/file attachments)
@@ -16,7 +16,7 @@ A production-ready team collaboration platform (Jira + Trello + Slack lite) buil
 ## Repo layout
 
 ```
-projectflow/
+nexora/
 ├── server/   # Express + Socket.IO API
 └── client/   # React SPA
 ```

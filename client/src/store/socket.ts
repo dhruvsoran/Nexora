@@ -33,7 +33,7 @@ export function connectSocket(): Socket | null {
 
   socket.on('connect_error', async (err) => {
     if (err.message !== 'Token expired') return;
-    const token = await refreshAccessToken();
+    const token = await refreshAccessToken().catch(() => null);
     if (token) socket?.connect();
   });
 
