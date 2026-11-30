@@ -13,7 +13,7 @@ import {
 import { getBoard } from '../api/boards';
 import { moveTask, createTask } from '../api/boards';
 import { errorMessage } from '../api/client';
-import { joinBoardRoom, leaveBoardRoom, getSocket } from '../store/socket';
+import { joinBoardRoom, leaveBoardRoom, useSocket } from '../store/socket';
 import { Board, Column, Task } from '../api/types';
 import { ColumnView } from '../components/board/ColumnView';
 import { TaskDrawer } from '../components/board/TaskDrawer';
@@ -40,10 +40,11 @@ export function BoardPage() {
     refetchOnWindowFocus: false,
   });
 
+  const socket = useSocket();
+
   useEffect(() => {
     joinBoardRoom(boardId);
-    const socket = getSocket();
-    if (!socket) return;
+    if (!socket) return () => leaveBoardRoom(boardId);
     const refresh = () => queryClient.invalidateQueries({ queryKey: ['board', boardId] });
     socket.on('task:created', refresh);
     socket.on('task:updated', refresh);
@@ -60,7 +61,7 @@ export function BoardPage() {
       socket.off('comment:created', refresh);
       socket.off('comment:deleted', refresh);
     };
-  }, [boardId, queryClient]);
+  }, [boardId, queryClient, socket]);
 
   const persistMove = useMutation({
     mutationFn: ({ taskId, columnId, order }: { taskId: string; columnId: string; order: number }) =>

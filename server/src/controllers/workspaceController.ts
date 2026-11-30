@@ -19,6 +19,7 @@ import { destroyFile } from '../services/cloudinary.js';
 import { AuditAction } from '../models/AuditLog.js';
 import { parseGrantableRole, assertObjectId } from '../utils/validate.js';
 import { assertMemberCapacity } from '../services/limits.js';
+import { addUserToWorkspaceRooms, removeUserFromWorkspaceRooms } from '../socket/index.js';
 
 const CACHE_TTL = 60;
 
@@ -107,6 +108,7 @@ export async function createWorkspace(req: AuthRequest, res: Response, next: Nex
       members: [req.user!._id],
     });
 
+    addUserToWorkspaceRooms(String(req.user!._id), String(ws._id));
     await recordAudit(String(req.user!._id), AuditAction.WORKSPACE_CREATED, 'workspace', String(ws._id), `Created "${name}"`);
 
     res.status(201).json({
@@ -282,6 +284,7 @@ export async function inviteMember(req: AuthRequest, res: Response, next: NextFu
 
     await ws.save();
     await invalidate(id);
+    if (target) addUserToWorkspaceRooms(String(target._id), String(ws._id));
     res.status(201).json({
       success: true,
       data: { message: target ? 'Member added' : 'Invitation registered for email' },
@@ -320,6 +323,7 @@ export async function removeMember(req: AuthRequest, res: Response, next: NextFu
     );
     await ws.save();
     await invalidate(id);
+    await removeUserFromWorkspaceRooms(memberId, String(ws._id)).catch(() => undefined);
 
     res.json({ success: true, data: { removed: true } });
   } catch (err) {

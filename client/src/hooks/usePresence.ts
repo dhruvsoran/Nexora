@@ -1,11 +1,12 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { getPresence } from '../api/chat';
-import { getSocket } from '../store/socket';
+import { useSocket } from '../store/socket';
 
 export function usePresence(workspaceId: string) {
   const queryClient = useQueryClient();
   const [onlineIds, setOnlineIds] = useState<Set<string>>(new Set());
+  const socket = useSocket();
 
   const query = useQuery({
     queryKey: ['presence', workspaceId],
@@ -14,7 +15,6 @@ export function usePresence(workspaceId: string) {
   });
 
   useEffect(() => {
-    const socket = getSocket();
     if (!socket) return;
     const handler = (payload: { workspaceId?: string; userId: string; online: boolean }) => {
       if (payload.workspaceId && payload.workspaceId === workspaceId) {
@@ -30,7 +30,7 @@ export function usePresence(workspaceId: string) {
     return () => {
       socket.off('presence:update', handler);
     };
-  }, [workspaceId]);
+  }, [workspaceId, socket]);
 
   useEffect(() => {
     if (query.data) setOnlineIds(new Set(query.data));

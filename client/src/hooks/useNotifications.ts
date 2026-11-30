@@ -1,17 +1,17 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { getSocket } from '../store/socket';
+import { useSocket } from '../store/socket';
 import { getNotifications } from '../api/notifications';
 import { useEffect } from 'react';
 
 export function useNotifications() {
   const queryClient = useQueryClient();
+  const socket = useSocket();
   const query = useQuery({
     queryKey: ['notifications'],
     queryFn: getNotifications,
   });
 
   useEffect(() => {
-    const socket = getSocket();
     if (!socket) return;
     const handler = () => {
       queryClient.invalidateQueries({ queryKey: ['notifications'] });
@@ -20,7 +20,7 @@ export function useNotifications() {
     return () => {
       socket.off('notification:new', handler);
     };
-  }, [queryClient]);
+  }, [queryClient, socket]);
 
   return query;
 }

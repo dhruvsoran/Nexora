@@ -8,7 +8,7 @@ import { uploadFile } from '../api/upload';
 import { errorMessage } from '../api/client';
 import { getWorkspace } from '../api/workspaces';
 import { usePresence } from '../hooks/usePresence';
-import { getSocket, joinChannelRoom, leaveChannelRoom, sendTyping } from '../store/socket';
+import { useSocket, joinChannelRoom, leaveChannelRoom, sendTyping } from '../store/socket';
 import { MessageItem } from '../api/types';
 import { Avatar } from '../components/ui/Avatar';
 import { Skeleton } from '../components/ui/Skeleton';
@@ -61,11 +61,12 @@ export function ChatPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
+  const socket = useSocket();
+
   useEffect(() => {
     if (!activeId) return;
     joinChannelRoom(activeId);
-    const socket = getSocket();
-    if (!socket) return;
+    if (!socket) return () => leaveChannelRoom(activeId);
 
     const onMessage = (msg: MessageItem) => {
       if (String(msg.channel) === activeId) {
@@ -90,7 +91,7 @@ export function ChatPage() {
       socket.off('message:new', onMessage);
       socket.off('typing', onTyping);
     };
-  }, [activeId, workspace.data]);
+  }, [activeId, workspace.data, socket]);
 
   const handleSend = async (body?: string) => {
     if (!activeId) return;

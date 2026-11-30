@@ -12,6 +12,7 @@ import { config } from '../config/index.js';
 import { getRedis, cacheKey } from '../config/redis.js';
 import { parseGrantableRole } from '../utils/validate.js';
 import { assertMemberCapacity } from '../services/limits.js';
+import { addUserToWorkspaceRooms } from '../socket/index.js';
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -173,6 +174,7 @@ export async function acceptInvite(req: AuthRequest, res: Response, next: NextFu
     ws.invitedEmails = (ws.invitedEmails ?? []).filter((e) => e !== invite.email);
     await ws.save();
     await getRedis().del(cacheKey('ws', String(ws._id))).catch(() => undefined);
+    addUserToWorkspaceRooms(String(req.user!._id), String(ws._id));
 
     res.json({ success: true, data: { workspaceId: String(ws._id) } });
   } catch (err) {
