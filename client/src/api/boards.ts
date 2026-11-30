@@ -84,11 +84,13 @@ export function createMilestone(
   boardId: string,
   payload: { name: string; description?: string; color?: string; dueDate?: string | null }
 ): Promise<Milestone> {
-  return api.post<{ data: Milestone }>(`/boards/${boardId}/milestones`, payload).then((r) => r.data.data);
+  return api
+    .post<{ data: { milestone: Milestone } }>(`/boards/${boardId}/milestones`, payload)
+    .then((r) => r.data.data.milestone);
 }
 
 export function updateMilestone(id: string, payload: Partial<{ name: string; description: string; color: string; dueDate: string | null }>) {
-  return api.patch<{ data: Milestone }>(`/milestones/${id}`, payload).then((r) => r.data.data);
+  return api.patch<{ data: { milestone: Milestone } }>(`/milestones/${id}`, payload).then((r) => r.data.data.milestone);
 }
 
 export function deleteMilestone(id: string) {

@@ -8,6 +8,10 @@ import { ApiError } from '../utils/ApiError.js';
 import { AuthRequest } from '../middleware/auth.js';
 import { isMember, requireRole, CAN_MANAGE } from '../services/membership.js';
 import { getRedis, cacheKey } from '../config/redis.js';
+import { assertBoardCapacity } from '../services/limits.js';
+import { isObjectId } from '../utils/validate.js';
+
+const HEX_COLOR = /^#[0-9a-f]{3,8}$/i;
 
 const CACHE_TTL = 30;
 
@@ -40,11 +44,14 @@ export async function createBoard(req: AuthRequest, res: Response, next: NextFun
     const { workspaceId } = req.params;
     const { name, description, key, color } = req.body;
     if (!name || !key) throw ApiError.badRequest('name and key are required');
+    if (!/^[A-Za-z0-9]{1,6}$/.test(String(key))) throw ApiError.badRequest('key must be 1-6 letters or digits');
+    if (color !== undefined && !HEX_COLOR.test(String(color))) throw ApiError.badRequest('color must be a hex color');
 
     const ws = await loadWorkspace(workspaceId);
     if (!isMember(ws.members as unknown as MemberDoc[], String(req.user!._id))) {
       throw ApiError.forbidden('You are not a member of this workspace');
     }
+    await assertBoardCapacity(ws);
 
     const board = await Board.create({
       workspace: ws._id,
@@ -73,7 +80,7 @@ export async function getBoard(req: AuthRequest, res: Response, next: NextFuncti
     if (!Types.ObjectId.isValid(id)) throw ApiError.badRequest('Invalid board id');
 
     const board = await Board.findById(id).lean();
-    if (!board) throw ApiError.notFound('Board not found');
+    if (!board || board.archived) throw ApiError.notFound('Board not found');
 
     const ws = await Workspace.findById(board.workspace).select('members name key').lean();
     if (!ws || !isMember(ws.members as unknown as MemberDoc[], String(req.user!._id))) {
@@ -88,7 +95,7 @@ export async function getBoard(req: AuthRequest, res: Response, next: NextFuncti
 
     const columns = (board.columns as ColumnDoc[]).sort((a, b) => a.order - b.order);
     const [tasks, milestones] = await Promise.all([
-      Task.find({ board: board._id, archived: { $ne: true } })
+      Task.find({ board: board._id })
         .sort({ order: 1 })
         .populate('assignees', 'name email avatar title')
         .populate('createdBy', 'name email avatar')
@@ -152,10 +159,12 @@ export async function getBoard(req: AuthRequest, res: Response, next: NextFuncti
             avatar: a.avatar ?? '',
           })
         ),
-        createdBy: {
-          id: String((t.createdBy as unknown as { _id: unknown })._id),
-          name: (t.createdBy as unknown as { name: string }).name,
-        },
+        createdBy: t.createdBy
+          ? {
+              id: String((t.createdBy as unknown as { _id: unknown })._id),
+              name: (t.createdBy as unknown as { name: string }).name,
+            }
+          : { id: '', name: 'Deleted user' },
         createdAt: t.createdAt,
         updatedAt: t.updatedAt,
       })),
@@ -179,29 +188,63 @@ export async function getBoard(req: AuthRequest, res: Response, next: NextFuncti
 export async function updateBoard(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
     const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) throw ApiError.badRequest('Invalid board id');
     const board = await Board.findById(id);
     if (!board) throw ApiError.notFound('Board not found');
 
     const ws = await loadWorkspace(String(board.workspace));
     requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
 
-    const { name, description, color, columns } = req.body;
+    const { name, description, color, columns, archived } = req.body;
     if (name !== undefined) board.name = name;
     if (description !== undefined) board.description = description;
-    if (color !== undefined) board.color = color;
-    if (columns !== undefined && Array.isArray(columns)) {
-      board.set(
-        'columns',
-        columns.map((c: Partial<ColumnDoc>, idx: number) => ({
-          _id: c._id ? new Types.ObjectId(c._id) : new Types.ObjectId(),
-          name: c.name ?? '',
-          color: c.color ?? '#64748b',
-          order: c.order ?? idx,
-          limit: c.limit ?? 0,
-        }))
-      );
+    if (color !== undefined) {
+      if (!HEX_COLOR.test(String(color))) throw ApiError.badRequest('color must be a hex color');
+      board.color = color;
+    }
+    if (archived === false && board.archived) {
+      await assertBoardCapacity(ws);
+      board.archived = false;
+    }
+
+    let orphanTarget: Types.ObjectId | null = null;
+    let removedColumnIds: Types.ObjectId[] = [];
+    if (columns !== undefined) {
+      if (!Array.isArray(columns) || columns.length === 0) throw ApiError.badRequest('A board needs at least one column');
+      if (columns.length > 20) throw ApiError.badRequest('Too many columns');
+      const next = columns.map((c: Partial<ColumnDoc> & { id?: string }, idx: number) => {
+        const existingId = String(c._id ?? c.id ?? '');
+        const colName = String(c.name ?? '').trim();
+        if (!colName) throw ApiError.badRequest('Column names cannot be empty');
+        return {
+          _id: isObjectId(existingId) ? new Types.ObjectId(existingId) : new Types.ObjectId(),
+          name: colName.slice(0, 60),
+          color: HEX_COLOR.test(String(c.color ?? '')) ? String(c.color) : '#64748b',
+          order: Number.isFinite(Number(c.order)) ? Number(c.order) : idx,
+          limit: Math.max(0, Number(c.limit) || 0),
+        };
+      });
+      const keep = new Set(next.map((c) => String(c._id)));
+      removedColumnIds = (board.columns as ColumnDoc[]).filter((c) => !keep.has(String(c._id))).map((c) => c._id!);
+      orphanTarget = next.slice().sort((a, b) => a.order - b.order)[0]._id;
+      board.set('columns', next);
     }
     await board.save();
+
+    // Tasks in deleted columns would otherwise vanish from the board: move them to the first column.
+    if (removedColumnIds.length && orphanTarget) {
+      const base = await Task.countDocuments({ board: board._id, columnId: orphanTarget });
+      const orphans = await Task.find({ board: board._id, columnId: { $in: removedColumnIds } }).sort({ order: 1 });
+      await Promise.all(
+        orphans.map((t, i) => {
+          t.columnId = orphanTarget!;
+          t.order = base + i;
+          t.completedAt = null;
+          return t.save();
+        })
+      );
+    }
+
     await invalidate(id);
     await getRedis().del(cacheKey('ws', String(board.workspace))).catch(() => undefined);
 
@@ -214,13 +257,15 @@ export async function updateBoard(req: AuthRequest, res: Response, next: NextFun
 export async function archiveBoard(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
     const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) throw ApiError.badRequest('Invalid board id');
     const board = await Board.findById(id);
     if (!board) throw ApiError.notFound('Board not found');
 
     const ws = await loadWorkspace(String(board.workspace));
     requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
 
-    board.archived = !board.archived;
+    // DELETE always archives (idempotent). Restore with PATCH { archived: false }.
+    board.archived = true;
     await board.save();
     await invalidate(id);
     await getRedis().del(cacheKey('ws', String(board.workspace))).catch(() => undefined);

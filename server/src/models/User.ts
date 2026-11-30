@@ -22,6 +22,10 @@ const userSchema = new Schema(
   { timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' } }
 );
 
+// Needed by global search, which runs a $text query on users. Without it MongoDB throws
+// "text index required for $text query" and the whole search request fails.
+userSchema.index({ name: 'text', email: 'text' });
+
 export type UserDoc = InferSchemaType<typeof userSchema> & {
   _id: mongoose.Types.ObjectId;
 };

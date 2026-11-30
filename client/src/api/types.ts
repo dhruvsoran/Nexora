@@ -85,9 +85,9 @@ export interface TaskDependency {
 }
 
 export interface TaskSubtask {
-  _id: string;
+  _id?: string;
   title: string;
-  completed: boolean;
+  done: boolean;
 }
 
 export interface VoiceNote {
