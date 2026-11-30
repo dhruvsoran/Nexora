@@ -17,6 +17,8 @@ import { getRedis, cacheKey } from '../config/redis.js';
 import { recordAudit } from '../services/audit.js';
 import { destroyFile } from '../services/cloudinary.js';
 import { AuditAction } from '../models/AuditLog.js';
+import { parseGrantableRole, assertObjectId } from '../utils/validate.js';
+import { assertMemberCapacity } from '../services/limits.js';
 
 const CACHE_TTL = 60;
 
@@ -86,6 +88,7 @@ export async function createWorkspace(req: AuthRequest, res: Response, next: Nex
   try {
     const { name, description, key, logo } = req.body;
     if (!name || !key) throw ApiError.badRequest('name and key are required');
+    if (!/^[A-Za-z0-9]{1,6}$/.test(String(key))) throw ApiError.badRequest('key must be 1-6 letters or digits');
 
     const ws = await Workspace.create({
       name,
@@ -185,7 +188,7 @@ export async function getWorkspace(req: AuthRequest, res: Response, next: NextFu
 
 export async function updateWorkspace(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { id } = req.params;
+    const id = assertObjectId(req.params.id, 'workspace id');
     const ws = await Workspace.findById(id);
     if (!ws) throw ApiError.notFound('Workspace not found');
     requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
@@ -205,28 +208,32 @@ export async function updateWorkspace(req: AuthRequest, res: Response, next: Nex
 
 export async function deleteWorkspace(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { id } = req.params;
+    const id = assertObjectId(req.params.id, 'workspace id');
     const ws = await Workspace.findById(id);
     if (!ws) throw ApiError.notFound('Workspace not found');
     requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), [WorkspaceRole.OWNER]);
 
-    await Board.deleteMany({ workspace: ws._id });
-    await Channel.deleteMany({ workspace: ws._id });
+    // Collect board ids BEFORE deleting, so their cache entries can be cleared afterwards.
     const boards = await Board.find({ workspace: ws._id }).select('_id').lean();
     const boardIds = boards.map((b) => b._id);
+    await Board.deleteMany({ workspace: ws._id });
+    await Channel.deleteMany({ workspace: ws._id });
 
     const [tasks, messages] = await Promise.all([
       Task.find({ workspace: ws._id }).select('attachments voiceNotes').lean(),
       Message.find({ workspace: ws._id }).select('attachments').lean(),
     ]);
-    const publicIds: string[] = [];
+    const files: Array<{ publicId: string; url?: string }> = [];
+    const collect = (list: unknown) => {
+      for (const f of (list ?? []) as Array<{ publicId?: string; url?: string }>) if (f.publicId) files.push({ publicId: f.publicId, url: f.url });
+    };
     for (const t of tasks) {
-      for (const a of (t.attachments ?? []) as Array<{ publicId?: string }>) if (a.publicId) publicIds.push(a.publicId);
-      for (const v of (t.voiceNotes ?? []) as Array<{ publicId?: string }>) if (v.publicId) publicIds.push(v.publicId);
+      collect(t.attachments);
+      collect(t.voiceNotes);
     }
-    for (const m of messages) {
-      for (const a of (m.attachments ?? []) as Array<{ publicId?: string }>) if (a.publicId) publicIds.push(a.publicId);
-    }
+    for (const m of messages) collect(m.attachments);
+    const comments = await Comment.find({ workspace: ws._id }).select('attachments').lean();
+    for (const c of comments) collect(c.attachments);
 
     await Task.deleteMany({ workspace: ws._id });
     await Milestone.deleteMany({ workspace: ws._id });
@@ -239,7 +246,7 @@ export async function deleteWorkspace(req: AuthRequest, res: Response, next: Nex
     for (const b of boardIds) {
       await getRedis().del(cacheKey('board', String(b))).catch(() => undefined);
     }
-    await Promise.all(publicIds.map((id) => destroyFile(id).catch(() => undefined)));
+    await Promise.all(files.map((f) => destroyFile(f.publicId, f.url).catch(() => undefined)));
 
     await recordAudit(String(req.user!._id), AuditAction.WORKSPACE_DELETED, 'workspace', String(ws._id), `Deleted "${ws.name}"`);
 
@@ -252,18 +259,23 @@ export async function deleteWorkspace(req: AuthRequest, res: Response, next: Nex
 export async function inviteMember(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
     const { id } = req.params;
-    const { email, role } = req.body;
-    if (!email) throw ApiError.badRequest('email is required');
+    const { email } = req.body;
+    if (!email || typeof email !== 'string') throw ApiError.badRequest('email is required');
+    const role = parseGrantableRole(req.body.role);
 
     const ws = await Workspace.findById(id);
     if (!ws) throw ApiError.notFound('Workspace not found');
-    requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
+    const myRole = requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
+    if (role === WorkspaceRole.ADMIN && myRole !== WorkspaceRole.OWNER) {
+      throw ApiError.forbidden('Only the owner can grant the admin role');
+    }
 
     const target = await User.findOne({ email: String(email).toLowerCase() });
     if (target) {
       const already = ws.members.some((m) => String(m.user) === String(target._id));
       if (already) throw ApiError.conflict('User is already a member');
-      ws.members.push({ user: target._id, role: role ?? WorkspaceRole.MEMBER });
+      assertMemberCapacity(ws);
+      ws.members.push({ user: target._id, role });
     } else if (!ws.invitedEmails.includes(String(email).toLowerCase())) {
       ws.invitedEmails.push(String(email).toLowerCase());
     }
@@ -281,12 +293,27 @@ export async function inviteMember(req: AuthRequest, res: Response, next: NextFu
 
 export async function removeMember(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { id, memberId } = req.params;
+    const { memberId } = req.params;
+    const id = assertObjectId(req.params.id, 'workspace id');
     const ws = await Workspace.findById(id);
     if (!ws) throw ApiError.notFound('Workspace not found');
-    requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
+    const members = ws.members as unknown as MemberDoc[];
+    const me = String(req.user!._id);
+    const isSelf = memberId === me;
 
     if (String(ws.owner) === memberId) throw ApiError.badRequest('Cannot remove the owner');
+    const targetRole = getRole(members, memberId);
+    if (!targetRole) throw ApiError.notFound('Member not found');
+
+    if (!isSelf) {
+      // Anyone may leave; removing others needs owner/admin, and only the owner can remove admins.
+      const myRole = requireRole(members, me, CAN_MANAGE);
+      if (targetRole === WorkspaceRole.ADMIN && myRole !== WorkspaceRole.OWNER) {
+        throw ApiError.forbidden('Only the owner can remove an admin');
+      }
+    } else if (!isMember(members, me)) {
+      throw ApiError.forbidden('You are not a member of this workspace');
+    }
     ws.set(
       'members',
       ws.members.filter((m) => String(m.user) !== memberId)
@@ -308,13 +335,28 @@ export async function updateMemberRole(req: AuthRequest, res: Response, next: Ne
 
     const ws = await Workspace.findById(id);
     if (!ws) throw ApiError.notFound('Workspace not found');
-    requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), [WorkspaceRole.OWNER]);
+    const me = String(req.user!._id);
+    requireRole(ws.members as unknown as MemberDoc[], me, [WorkspaceRole.OWNER]);
 
     const member = ws.members.find((m) => String(m.user) === memberId);
     if (!member) throw ApiError.notFound('Member not found');
-    if (String(ws.owner) === memberId && role !== WorkspaceRole.OWNER) {
-      throw ApiError.badRequest('The owner must keep the owner role');
+    if (String(ws.owner) === memberId) {
+      throw ApiError.badRequest('Transfer ownership to another member to change your own role');
     }
+
+    if (role === WorkspaceRole.OWNER) {
+      // Ownership transfer: exactly one owner at a time. The previous owner becomes an admin.
+      const current = ws.members.find((m) => String(m.user) === me);
+      if (current) current.role = WorkspaceRole.ADMIN;
+      member.role = WorkspaceRole.OWNER;
+      ws.owner = member.user;
+      await ws.save();
+      await invalidate(id);
+      await recordAudit(me, AuditAction.ROLE_CHANGED, 'workspace', String(ws._id), `Transferred ownership to ${memberId}`);
+      res.json({ success: true, data: { updated: true, transferred: true } });
+      return;
+    }
+
     member.role = role;
     await ws.save();
     await invalidate(id);
@@ -327,7 +369,7 @@ export async function updateMemberRole(req: AuthRequest, res: Response, next: Ne
 
 export async function members(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { id } = req.params;
+    const id = assertObjectId(req.params.id, 'workspace id');
     const ws = await Workspace.findById(id);
     if (!ws) throw ApiError.notFound('Workspace not found');
     if (!isMember(ws.members as unknown as MemberDoc[], String(req.user!._id))) {

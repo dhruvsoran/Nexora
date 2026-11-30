@@ -9,6 +9,9 @@ import { AuthRequest } from '../middleware/auth.js';
 import { requireRole, CAN_MANAGE, isMember } from '../services/membership.js';
 import { sendInviteEmail } from '../services/mail.js';
 import { config } from '../config/index.js';
+import { getRedis, cacheKey } from '../config/redis.js';
+import { parseGrantableRole } from '../utils/validate.js';
+import { assertMemberCapacity } from '../services/limits.js';
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -38,13 +41,18 @@ function serialize(invite: {
 
 export async function createInvite(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { workspaceId, email, role } = req.body;
+    const { workspaceId, email } = req.body;
     if (!workspaceId || !Types.ObjectId.isValid(workspaceId)) throw ApiError.badRequest('A valid workspaceId is required');
     if (!email || !EMAIL_RE.test(String(email).toLowerCase())) throw ApiError.badRequest('A valid email is required');
+    const role = parseGrantableRole(req.body.role);
 
     const ws = await Workspace.findById(workspaceId);
     if (!ws) throw ApiError.notFound('Workspace not found');
-    requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
+    const myRole = requireRole(ws.members as unknown as MemberDoc[], String(req.user!._id), CAN_MANAGE);
+    if (role === WorkspaceRole.ADMIN && myRole !== WorkspaceRole.OWNER) {
+      throw ApiError.forbidden('Only the owner can invite admins');
+    }
+    assertMemberCapacity(ws);
 
     const norm = String(email).toLowerCase();
     const target = await User.findOne({ email: norm });
@@ -61,7 +69,7 @@ export async function createInvite(req: AuthRequest, res: Response, next: NextFu
     const invite = await Invitation.create({
       workspace: ws._id,
       email: norm,
-      role: role ?? WorkspaceRole.MEMBER,
+      role,
       token,
       invitedBy: req.user!._id,
       expiresAt: new Date(Date.now() + INVITE_TTL_MS),
@@ -149,13 +157,22 @@ export async function acceptInvite(req: AuthRequest, res: Response, next: NextFu
       return;
     }
 
-    ws.members.push({ user: req.user!._id, role: invite.role as WorkspaceRole });
+    assertMemberCapacity(ws);
+
+    // Claim the invite atomically so a double-click / replay can't add the user twice.
+    const claimed = await Invitation.findOneAndUpdate(
+      { _id: invite._id, status: InviteStatus.PENDING },
+      { $set: { status: InviteStatus.ACCEPTED } },
+      { new: true }
+    );
+    if (!claimed) throw ApiError.conflict('This invitation has already been used');
+
+    // Invites can never grant ownership (older invites may still carry "owner").
+    const role = invite.role === WorkspaceRole.ADMIN ? WorkspaceRole.ADMIN : WorkspaceRole.MEMBER;
+    ws.members.push({ user: req.user!._id, role });
     ws.invitedEmails = (ws.invitedEmails ?? []).filter((e) => e !== invite.email);
     await ws.save();
-    await getRedisDel(ws._id);
-
-    invite.status = InviteStatus.ACCEPTED;
-    await invite.save();
+    await getRedis().del(cacheKey('ws', String(ws._id))).catch(() => undefined);
 
     res.json({ success: true, data: { workspaceId: String(ws._id) } });
   } catch (err) {
@@ -189,6 +206,7 @@ export async function listInvites(req: AuthRequest, res: Response, next: NextFun
 export async function revokeInvite(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
     const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) throw ApiError.badRequest('Invalid invitation id');
     const invite = await Invitation.findById(id);
     if (!invite) throw ApiError.notFound('Invitation not found');
 
@@ -203,9 +221,4 @@ export async function revokeInvite(req: AuthRequest, res: Response, next: NextFu
   } catch (err) {
     next(err);
   }
-}
-
-async function getRedisDel(_id: Types.ObjectId): Promise<void> {
-  const { getRedis, cacheKey } = await import('../config/redis.js');
-  await getRedis().del(cacheKey('ws', String(_id))).catch(() => undefined);
 }

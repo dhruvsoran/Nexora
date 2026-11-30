@@ -12,7 +12,7 @@ import { errorMessage } from '../../api/client';
 import { useAuthStore } from '../../store/auth';
 import { Avatar } from '../ui/Avatar';
 import { Spinner } from '../ui/Spinner';
-import { cn } from '../../lib/utils';
+import { cn, safeHref } from '../../lib/utils';
 import { VoiceRecorder } from './VoiceRecorder';
 
 const priorityOptions = ['urgent', 'high', 'medium', 'low'];
@@ -467,8 +467,8 @@ export function TaskDrawer({ board, task, onClose }: { board: Board; task: Task;
                         <span className="text-[11px] text-slate-500 dark:text-slate-400">{format(new Date(c.createdAt), 'MMM d, HH:mm')}</span>
                       </div>
                       <p className="text-sm whitespace-pre-wrap text-slate-700 dark:text-slate-200">{c.body}</p>
-                      {c.attachments.map((a) => (
-                        <a key={a.publicId} href={a.url} target="_blank" rel="noreferrer" className="mt-1 flex items-center gap-1 text-xs text-orange-600 hover:underline">
+                      {c.attachments.filter((a) => safeHref(a.url)).map((a) => (
+                        <a key={a.publicId} href={safeHref(a.url)} target="_blank" rel="noopener noreferrer" className="mt-1 flex items-center gap-1 text-xs text-orange-600 hover:underline">
                           <Paperclip size={12} /> {a.name}
                         </a>
                       ))}
